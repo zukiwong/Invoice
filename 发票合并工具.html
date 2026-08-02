@@ -129,8 +129,8 @@
       <path d="M20.39 18.39A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.3"/>
     </svg>
     <p>将 PDF 车票文件拖拽到此处，或 <strong style="color:#1a73e8">点击选择文件</strong></p>
-    <small>支持多个 PDF 文件 · 每张 A4 排 4 张车票</small>
-    <input type="file" id="file-input" multiple accept=".pdf,application/pdf" />
+    <small>支持 PDF、JPG、PNG · 每张 A4 排 4 张</small>
+    <input type="file" id="file-input" multiple accept=".pdf,application/pdf,.jpg,.jpeg,.png,image/jpeg,image/png" />
   </div>
 
   <div id="file-list"></div>
@@ -252,18 +252,42 @@
   exportBtn.addEventListener('click', exportPDF);
 
   async function handleNewFiles(rawFiles) {
-    const pdfs = rawFiles.filter(f => f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf'));
+    const ACCEPTED = ['application/pdf','image/jpeg','image/png'];
+    const EXT = ['.pdf','.jpg','.jpeg','.png'];
+    const pdfs = rawFiles.filter(f => ACCEPTED.includes(f.type) || EXT.some(e => f.name.toLowerCase().endsWith(e)));
     if (!pdfs.length) return;
     for (const f of pdfs) {
       const ab    = await f.arrayBuffer();
-      const thumb = await renderThumb(ab);
+      const thumb = await renderThumb(ab, f);
       files.push({ file: f, arrayBuffer: ab, thumbCanvas: thumb });
     }
     render();
   }
 
-  async function renderThumb(ab) {
+  function isImage(file) {
+    return file.type === 'image/jpeg' || file.type === 'image/png' ||
+           file.name.toLowerCase().endsWith('.jpg') || file.name.toLowerCase().endsWith('.jpeg') ||
+           file.name.toLowerCase().endsWith('.png');
+  }
+
+  async function renderThumb(ab, file) {
     try {
+      if (isImage(file)) {
+        return await new Promise(resolve => {
+          const url = URL.createObjectURL(new Blob([ab], { type: file.type }));
+          const img = new Image();
+          img.onload = () => {
+            const c = document.createElement('canvas');
+            const scale = 68 / img.height;
+            c.width = img.width * scale; c.height = 68;
+            c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+            URL.revokeObjectURL(url);
+            resolve(c);
+          };
+          img.onerror = () => { URL.revokeObjectURL(url); resolve(null); };
+          img.src = url;
+        });
+      }
       const pdf   = await pdfjsLib.getDocument({ data: ab.slice(0) }).promise;
       const page  = await pdf.getPage(1);
       const scale = 68 / page.getViewport({ scale: 1 }).height;
@@ -356,9 +380,26 @@
           const cellY = A4_H - MARGIN - (row + 1) * cellH - row * GAP;
 
           try {
-            const srcDoc    = await PDFDocument.load(batch[j].arrayBuffer.slice(0));
-            const [srcPage] = await outDoc.copyPages(srcDoc, [0]);
-            const { width: sw, height: sh } = srcPage.getSize();
+            const item = batch[j];
+            let sw, sh, drawFn;
+
+            if (isImage(item.file)) {
+              // 图片：embedJpg / embedPng
+              const isJpg = item.file.type === 'image/jpeg' || item.file.name.toLowerCase().endsWith('.jpg') || item.file.name.toLowerCase().endsWith('.jpeg');
+              const img = isJpg
+                ? await outDoc.embedJpg(item.arrayBuffer.slice(0))
+                : await outDoc.embedPng(item.arrayBuffer.slice(0));
+              sw = img.width; sh = img.height;
+              drawFn = (opts) => page.drawImage(img, opts);
+            } else {
+              // PDF
+              const srcDoc    = await PDFDocument.load(item.arrayBuffer.slice(0));
+              const [srcPage] = await outDoc.copyPages(srcDoc, [0]);
+              const size = srcPage.getSize();
+              sw = size.width; sh = size.height;
+              const embedded = await outDoc.embedPage(srcPage);
+              drawFn = (opts) => page.drawPage(embedded, opts);
+            }
 
             const scale = Math.min(cellW / sh, cellH / sw);
             const footW = sh * scale;
@@ -366,8 +407,7 @@
             const dx = cellX + (cellW - footW) / 2;
             const dy = cellY + (cellH - footH) / 2;
 
-            const embedded = await outDoc.embedPage(srcPage);
-            page.drawPage(embedded, {
+            drawFn({
               x: dx + footW,
               y: dy,
               width: sw * scale,
@@ -375,7 +415,7 @@
               rotate: degrees(90),
             });
           } catch (err) {
-            console.error(`第 ${i + j + 1} 张嵌入失败:`, err);
+            console.error(`第 ${i + j + 1} 张处理失败:`, err);
           }
         }
       }
